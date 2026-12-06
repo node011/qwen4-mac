@@ -1,0 +1,79 @@
+# Daily operations
+
+## CLIs
+
+```bash
+omlx-model start     # start oMLX + Splash (serves on http://127.0.0.1:9090/v1)
+omlx-model status    # shows model, context, port
+omlx-model stop
+omlx-model logs      # tail -f the server log
+```
+
+oMLX auto-starts at login via brew services; `omlx-model start` is only needed after a
+stop or a boot where the service didn't come up.
+
+## Model ids
+
+```
+Qwen4-35B-A3B-oQ4e-mtp        # the main model (262144 ctx) — use this one
+Qwen4-35B-A3B-Dflash2         # the draft model; appears in /v1/models, never select it
+```
+
+## What normal looks like
+
+| Turn | Time |
+|---|---|
+| cache-hit (repeat or grow slightly) | 0.8–3s |
+| 35k+ new-context prefill (turn 1, post-restart) | 10–30s |
+| 100k+ deep prefill | 27–50s (KV past ~254k reads from SSD) |
+
+Memory: Splash pinned at the budget (18 GB), system ~30% free. The oMLX guard log may
+show `Memory pressure level: ok -> soft` cycling — that's normal breathing, not a fault.
+
+## Troubleshooting
+
+**`Request aborted: process memory limit exceeded`** — another process ate the headroom
+(the budget is static, macOS's share isn't). Close the offender or lower
+`splash_max_memory_gb`. If it persists: `omlx restart`.
+
+**Slow deep-context turns** — expected past ~254k tokens: KV is served from the SSD
+cache. Resident budget scales with `splash_max_memory_gb` if you need more in RAM.
+
+**409 "Splash cannot serve ... needs tokenizer.json"** — the compat dir was removed or
+the model dir was re-downloaded. Re-run `./llm-setup.sh` — every step is idempotent and
+it will rebuild only what's missing.
+
+**Garbage/corrupted model output** — tokenizer-compat problem. Verify:
+`python3 -c "from tokenizers import Tokenizer; t=Tokenizer.from_file('<model>/tokenizer-compat/tokenizer.json'); print(t.decode(t.encode('hello world').ids))"`
+If it doesn't roundtrip, re-run step 5 of the setup script.
+
+**oMLX updated and lost Qwen4 Splash support** — you're on a stable build that predates
+it. `brew uninstall jundot/omlx/omlx && brew install --HEAD jundot/omlx/omlx`.
+
+## omp integration
+
+Provider `local-omlx` is registered by the script:
+
+```yaml
+local-omlx:
+  baseUrl: http://127.0.0.1:9090/v1
+  models:
+    - id: Qwen4-35B-A3B-oQ4e-mtp
+      contextWindow: 262144
+      maxTokens: 16384
+      reasoning: True
+      tool_call: True
+```
+
+Set as default in `~/.omp/agent/config.yml`:
+`default: local-omlx/Qwen4-35B-A3B-oQ4e-mtp:low`. Config is read at session start —
+new sessions only.
+
+## Reverting
+
+The MLX-engine path still exists (it's just the default engine without
+`external_engine: splash`) and runs at 102 tok/s / 56k context if you ever need it:
+
+```json
+// model_settings.json: set "external_engine": null, "max_context_window": 57344
+```
