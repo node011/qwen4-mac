@@ -65,10 +65,26 @@ The full story is in [docs/memory-war.md](docs/memory-war.md) — every dead end
 (guard tiers, turboquant, fp16, ceiling math, 8 configurations, one system crash) and why the
 Splash engine's SSD-streaming architecture is the only thing that closes the math on 36 GB.
 
+## Benchmarking models
+
+[`benchmark/`](benchmark/) carries a 293-question webapp-pentest benchmark
+(4-option multiple choice: vuln-class recognition from held-out CVE descriptions,
+severity triage, methodology, generalization). It works with any
+OpenAI-compatible endpoint:
+
+```bash
+cd benchmark
+python3 run_any_model.py --base-url http://127.0.0.1:9090/v1 --model Qwen4-35B-A3B-oQ4e-mtp
+python3 score.py answers-Qwen4-35B-A3B-oQ4e-mtp.jsonl
+```
+
+The `--model` id must match `/v1/models` exactly. Random baseline: 25%.
+
 ## Layout
 
 ```
 llm-setup.sh        # the whole setup, one idempotent script
+benchmark/          # 293-question webapp-pentest benchmark + runner + scorer
 docs/
   memory-war.md     # what didn't work and why — read before tuning anything
   operations.md     # daily use, CLIs, fallback lanes, troubleshooting
