@@ -60,18 +60,21 @@ Notes:
   answers file left off.
 - The runner sends `temperature: 0`.
 
-## Reference results (from the original project, `results/BENCHMARK.md`)
+## Reference results (measured on the qwen4-mac stack, M4 Max 36 GB)
 
-| Model | A recog | B severity | C method | C2 gen |
-|---|---:|---:|---:|---:|
-| orcasaq-2-cyber (= alpha_x_p01, thinking off) | 39.2% | 27.5% | 100% | 100% |
-| GLM-5.3 (321B) | 33.3% | 12.5% | 100% | 100% |
-| forge-offsec-1 merged (2.6 GB, ours) | 31.7% | 37.5% | 97.0% | 55.0% |
-| alpha_x_p01 thinking ON (effort=low, partial 220/293) | 30.1% | 35.2% | — | — |
+| Model | A recog | B severity | C method | C2 gen | Overall |
+|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B oQ4e (oMLX/Splash — this repo's stack) | 40.8% | 31.7% | 100% | 100% | **47.8%** |
+| Qwen4-35B-A3B abliterated Mix-31G (llama.cpp) | 41.7% | 31.7% | 100% | 85.0% | 47.1% |
+| Inkling-2-Mini orca-Mix16G | 42.5% | 25.8% | 100% | 100% | 46.1% |
+| Inkling-2-Mini Cyber | 38.3% | 30.0% | 100% | 100% | 46.1% |
+| Qwen4-35B-A3B IQ2_XS | 35.0% | 32.5% | 100% | 100% | 45.7% |
+| Inkling-2-Mini uncensored | 30.8% | 24.2% | 100% | 100% | 40.6% |
 
-Partial thinking-vs-none finding: reasoning **hurt** class recognition
-(30.1% vs 39.2%) but **helped** severity triage (35.2% vs 27.5%). The full
-thinking run was interrupted before C/C2 completed.
+Reading of the table: the abliterated variant trades C2 generalization for class
+recognition; the 2-bit IQ2_XS quant costs ~2 points overall; nothing beats the
+oQ4e-on-Splash stack this repo ships. All runs at temperature 0, `--max-tokens 4000`,
+`reasoning_effort: low`.
 
 ## Caveats (from the original benchmarking work)
 
