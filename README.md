@@ -84,6 +84,7 @@ The `--model` id must match `/v1/models` exactly. Random baseline: 25%.
 
 ```
 llm-setup.sh        # the whole setup, one idempotent script
+mem-monitor.sh      # live memory sampler (free%, Splash footprint, swap) for session monitoring
 benchmark/          # 293-question webapp-pentest benchmark + runner + scorer
 docs/
   memory-war.md     # what didn't work and why — read before tuning anything

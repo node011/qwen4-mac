@@ -30,6 +30,17 @@ Qwen4-35B-A3B-Dflash2         # the draft model; appears in /v1/models, never se
 Memory: Splash pinned at the budget (18 GB), system ~30% free. The oMLX guard log may
 show `Memory pressure level: ok -> soft` cycling — that's normal breathing, not a fault.
 
+## Monitoring memory during a session
+
+```bash
+./mem-monitor.sh /tmp/session-mem.log 5   # samples free%, Splash GB, swap every 5s
+```
+
+Run it in the background (`nohup ./mem-monitor.sh &`) while a workload session runs,
+then read the log afterwards: peaks, whether the Splash budget held, and whether swap
+grew (new debt) or stayed flat. Note that `ps` RSS lies on macOS — Metal GPU-wired
+memory is excluded; the script uses `footprint`'s phys_footprint, which includes it.
+
 ## Troubleshooting
 
 **`Request aborted: process memory limit exceeded`** — another process ate the headroom
