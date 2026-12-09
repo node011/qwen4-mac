@@ -7,15 +7,19 @@
 # What this builds:
 #   1. oMLX (HEAD build — carries Qwen4-on-Splash support, PRs #5928 + #6069)
 #   2. Splash 1.7.7 engine (incoai/tap/splash)
-#   3. Qwen4-35B-A3B-oQ4e-mtp model + DFlash2 draft (HuggingFace, ~34 GB download)
-#   4. Tokenizer-compat conversion (tiktoken.model -> tokenizer.json) — Qwen4 ships no HF fast tokenizer
-#   5. Real chat_template.jinja (mlx-community Qwen4-35B-A3B-4bit — the oQ4e repo's is absent)
-#   6. oMLX settings: Splash engine, 18 GB budget, custom 28 GB guard, port 9090, 262k ctx
-#   7. omp registration: local-omlx provider, contextWindow 262144
-#   8. omlx-model CLI (~/.local/bin)
+#   3. Qwen4-35B-A3B-Uncensored MLX oQ4e-MTP model + DFlash2 draft (HuggingFace, ~34 GB)
+#   4. Tokenizer setup (the uncensored repo ships a ready tokenizer-compat — validated, not converted)
+#   5. oMLX settings: Splash engine, 18 GB budget, custom 28 GB guard, port 9090, 262k ctx
+#   6. omp registration: local-omlx provider, contextWindow 262144
+#   7. qwen4 CLI (~/.local/bin)
 #
-# Requires: Homebrew, HF token with access to mlx-community (in ~/.cache/huggingface/token
-#           or exported as HF_TOKEN).
+# Model note: Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP is an abliterated (uncensored)
+# build with the EXACT same oQ4e-MTP quant layout as mlx-community's original (3260/3260
+# tensors identical, same shards). Uncensored = no refusal friction on RCE/exploit-PoC work
+# for authorized security testing. The censored original can be swapped in by changing the
+# repo/id below if preferred.
+#
+# Requires: Homebrew, HF token (in ~/.cache/huggingface/token or exported as HF_TOKEN).
 set -euo pipefail
 
 # ── tune per machine ─────────────────────────────────────────────────────────
@@ -23,7 +27,8 @@ SPLASH_MAX_GB=18      # Splash RAM budget (18 on 36GB; ~12-14 on 24GB machines)
 GUARD_CEILING_GB=28   # oMLX memory guard custom ceiling (28 on 36GB; ~20 on 24GB)
 CTX=262144            # context window (262144 validated; up to 1048576 native)
 PORT=9090
-MODEL_ID="Qwen4-35B-A3B-oQ4e-mtp"
+MODEL_REPO="Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP"
+MODEL_ID="Qwen4-35B-A3B-Uncensored-oQ4e-MTP"
 MODELS_DIR="$HOME/.omlx/models"
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -71,82 +76,57 @@ MAIN_DIR="$MODELS_DIR/$MODEL_ID"
 DRAFT_DIR="$MODELS_DIR/Qwen4-35B-A3B-Dflash2"
 mkdir -p "$MAIN_DIR" "$DRAFT_DIR"
 
-# main model shards + config (read the shard list from the index)
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp config.json "$MAIN_DIR"
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp generation_config.json "$MAIN_DIR"
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp model.safetensors.index.json "$MAIN_DIR"
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp preprocessor_config.json "$MAIN_DIR" || true
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp processor_config.json "$MAIN_DIR" || true
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp tokenizer_config.json "$MAIN_DIR"
-dl mlx-community/Qwen4-35B-A3B-oQ4e-mtp tiktoken.model "$MAIN_DIR"
+# main model files (the uncensored repo ships everything needed)
+dl "$MODEL_REPO" config.json "$MAIN_DIR"
+dl "$MODEL_REPO" generation_config.json "$MAIN_DIR"
+dl "$MODEL_REPO" model.safetensors.index.json "$MAIN_DIR"
+dl "$MODEL_REPO" preprocessor_config.json "$MAIN_DIR" || true
+dl "$MODEL_REPO" processor_config.json "$MAIN_DIR" || true
+dl "$MODEL_REPO" tokenizer_config.json "$MAIN_DIR"
+dl "$MODEL_REPO" tiktoken.model "$MAIN_DIR"
+dl "$MODEL_REPO" chat_template.jinja "$MAIN_DIR"
+dl "$MODEL_REPO" oq_imatrix_report.json "$MAIN_DIR" || true
+# their tokenizer-compat is ready-made and validated (roundtrip-exact)
+mkdir -p "$MAIN_DIR/tokenizer-compat"
+curl -f -L --retry 3 -H "Authorization: Bearer $TOKEN" \
+  "https://huggingface.co/$MODEL_REPO/resolve/main/tokenizer-compat/tokenizer.json" \
+  -o "$MAIN_DIR/tokenizer-compat/tokenizer.json"
 # DFlash2 draft (790 MB) — required by Splash for Qwen4
 dl RadixArk/Qwen4-35B-A3B-Dflash2 config.json "$DRAFT_DIR"
 dl RadixArk/Qwen4-35B-A3B-Dflash2 model.safetensors "$DRAFT_DIR"
 
-# chat template — the oQ4e repo does not ship one; the 4bit repo's is the real Qwen4 template
-dl mlx-community/Qwen4-35B-A3B-4bit chat_template.jinja "$MAIN_DIR"
-[ "$(stat -f%z "$MAIN_DIR/chat_template.jinja")" -lt 1000 ] && { echo "ERROR: chat_template.jinja corrupt"; exit 1; }
-
 # download the main shards listed by the index
 while IFS=$'\t' read -r repo file; do dl "$repo" "$file" "$MAIN_DIR"; done \
-  < <(python3 - "$MAIN_DIR/model.safetensors.index.json" <<'EOF'
+  < <(python3 - "$MAIN_DIR/model.safetensors.index.json" "$MODEL_REPO" <<'EOF'
 import json, sys
 idx = json.load(open(sys.argv[1]))
 for shard in sorted(set(idx["weight_map"].values())):
-    print(f"mlx-community/Qwen4-35B-A3B-oQ4e-mtp\t{shard}")
+    print(f"{sys.argv[2]}\t{shard}")
 EOF
 )
 
-step "5/7 Build tokenizer-compat (Qwen4 has no HF tokenizer.json)"
-# Splash requires tokenizer.json; Qwen4 ships tiktoken.model + custom code.
-# Convert with transformers' TikTokenConverter using Qwen4's exact pre-tokenizer regex,
-# then add ByteLevel pre_tokenizer/decoder + special tokens. Validated: roundtrip-exact
-# on text, code, unicode.
+step "5/7 Tokenizer setup"
+# The uncensored repo ships a ready tokenizer-compat/tokenizer.json (validated roundtrip-exact
+# on text/code/unicode) and a real chat_template.jinja — no conversion needed. We only:
+#   1. verify the roundtrip (fail fast on corrupt downloads)
+#   2. neutralize the custom-code auto_map in tokenizer_config.json (fast class is enough)
+#   3. mirror tokenizer.json + config into root and compat dir for both lookup paths
 OMPYPY=/opt/homebrew/opt/omlx/libexec/bin/python3.11
-"$OMPYPY" -m pip install -q tiktoken xgrammar 2>/dev/null || \
-  /opt/homebrew/opt/omlx/libexec/bin/pip3.11 install -q tiktoken xgrammar
-mkdir -p "$MAIN_DIR/tokenizer-compat"
 "$OMPYPY" - "$MAIN_DIR" <<'EOF'
-import json, sys
-from transformers.convert_slow_tokenizer import TikTokenConverter
+import json, sys, shutil
 model_dir = sys.argv[1]
-# Qwen4 pat_str (from tokenization_qwen4.py)
-pat = ("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}"
-       "| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
-conv = TikTokenConverter(f"{model_dir}/tiktoken.model", pattern=pat)
-fast = conv.tokenizer()
-out = f"{model_dir}/tokenizer-compat/tokenizer.json"
-fast.save(out)
-# ByteLevel pre_tokenizer + decoder (without these, encode splits every character)
-d = json.load(open(out))
-d["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": [
-    {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]}
-d["decoder"] = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}
-# special tokens from tokenizer_config.json
-tc = json.load(open(f"{model_dir}/tokenizer_config.json"))
-d["added_tokens"] = [
-    {"id": int(t), "content": s["content"], "special": True, "single_word": False,
-     "lstrip": False, "rstrip": False, "normalized": False}
-    for t, s in (tc.get("added_tokens_decoder") or {}).items()]
-json.dump(d, open(out, "w"))
-# validate roundtrip
 from tokenizers import Tokenizer
-tok = Tokenizer.from_file(out)
+tok = Tokenizer.from_file(f"{model_dir}/tokenizer-compat/tokenizer.json")
 probe = "The quick brown fox jumps over the lazy dog! naïve café 中文 🚀"
-assert tok.decode(tok.encode(probe).ids) == probe, "roundtrip FAILED"
-print("tokenizer-compat OK (roundtrip verified)")
-EOF
-cp "$MAIN_DIR/tokenizer-compat/tokenizer.json" "$MAIN_DIR/tokenizer.json"
-# neutralize custom-code references (auto_map points at files we don't ship)
-python3 - "$MAIN_DIR" <<'EOF'
-import json, sys
-d = sys.argv[1]
-tc = json.load(open(f"{d}/tokenizer_config.json"))
+assert tok.decode(tok.encode(probe).ids) == probe, "tokenizer roundtrip FAILED"
+print("tokenizer-compat roundtrip OK")
+tc = json.load(open(f"{model_dir}/tokenizer_config.json"))
 tc.pop("auto_map", None)
 tc["tokenizer_class"] = "PreTrainedTokenizerFast"
-json.dump(tc, open(f"{d}/tokenizer_config.json", "w"), indent=2)
-import shutil; shutil.copy(f"{d}/tokenizer_config.json", f"{d}/tokenizer-compat/tokenizer_config.json")
-print("tokenizer_config: PreTrainedTokenizerFast, auto_map removed")
+json.dump(tc, open(f"{model_dir}/tokenizer_config.json", "w"), indent=2)
+shutil.copy(f"{model_dir}/tokenizer_config.json", f"{model_dir}/tokenizer-compat/tokenizer_config.json")
+shutil.copy(f"{model_dir}/tokenizer-compat/tokenizer.json", f"{model_dir}/tokenizer.json")
+print("tokenizer_config neutralized; tokenizer.json at root + compat")
 EOF
 
 step "6/7 oMLX settings"
@@ -179,7 +159,7 @@ import json, sys, os
 ctx, draft = int(sys.argv[1]), sys.argv[2]
 p = os.path.expanduser("~/.omlx/model_settings.json")
 d = json.load(open(p))
-m = d["models"].setdefault("Qwen4-35B-A3B-oQ4e-mtp", {})
+m = d["models"].setdefault("Qwen4-35B-A3B-Uncensored-oQ4e-MTP", {})
 m.update({
   "external_engine": "splash",
   "dflash_draft_model": draft,
@@ -196,36 +176,36 @@ EOF
 
 step "7/7 CLI + omp registration"
 mkdir -p ~/.local/bin
-cat > ~/.local/bin/omlx-model <<'CLI'
+cat > ~/.local/bin/qwen4 <<'CLI'
 #!/usr/bin/env bash
-# omlx-model — start/stop the oMLX Qwen4/Splash server from anywhere.
-# Usage: omlx-model {start|stop|status|logs}
-# Server: http://127.0.0.1:9090/v1  model id: Qwen4-35B-A3B-oQ4e-mtp
+# qwen4 — start/stop the oMLX Qwen4/Splash server from anywhere.
+# Usage: qwen4 {start|stop|status|logs}
+# Server: http://127.0.0.1:9090/v1  model id: Qwen4-35B-A3B-Uncensored-oQ4e-MTP
 set -u
 PORT=9090
-MODEL_ID="Qwen4-35B-A3B-oQ4e-mtp"
+MODEL_ID="Qwen4-35B-A3B-Uncensored-oQ4e-MTP"
 running() { curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q "$MODEL_ID"; }
 case "${1:-}" in
   start)
-    if running; then echo "oMLX already running on :$PORT"; exit 0; fi
+    if running; then echo "qwen4 already running on :$PORT"; exit 0; fi
     brew services start jundot/omlx/omlx 2>&1 | tail -1
     echo -n "waiting for server"
     for i in $(seq 1 60); do
       if running; then echo " ok (http://127.0.0.1:$PORT/v1, $MODEL_ID)"; exit 0; fi
       echo -n "."; sleep 5
     done
-    echo " timeout — check: omlx-model logs"; exit 1 ;;
+    echo " timeout — check: qwen4 logs"; exit 1 ;;
   stop) brew services stop jundot/omlx/omlx 2>&1 | tail -1 ;;
   status)
     if running; then
-      CTX=$(curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" | python3 -c "import json,sys; print(json.load(sys.stdin)['data'][0]['max_model_len'])" 2>/dev/null)
-      echo "oMLX RUNNING — $MODEL_ID | ${CTX:-?} ctx | http://127.0.0.1:$PORT/v1"
-    else echo "oMLX stopped"; fi ;;
+      CTX=$(curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" | python3 -c "import json,sys; d=[m for m in json.load(sys.stdin)['data'] if m['id']=='$MODEL_ID']; print(d[0]['max_model_len'] if d else '?')" 2>/dev/null)
+      echo "qwen4 RUNNING — $MODEL_ID | ${CTX:-?} ctx | http://127.0.0.1:$PORT/v1"
+    else echo "qwen4 stopped"; fi ;;
   logs) tail -n 50 -f ~/.omlx/logs/server.log ;;
-  *) echo "usage: omlx-model {start|stop|status|logs}"; exit 1 ;;
+  *) echo "usage: qwen4 {start|stop|status|logs}"; exit 1 ;;
 esac
 CLI
-chmod +x ~/.local/bin/omlx-model
+chmod +x ~/.local/bin/qwen4
 
 # omp provider registration (idempotent)
 if [ -f ~/.omp/agent/models.yml ] && ! grep -q "local-omlx:" ~/.omp/agent/models.yml; then
@@ -238,7 +218,7 @@ block = f"""
     apiKey: local
     api: openai-completions
     models:
-      - id: Qwen4-35B-A3B-oQ4e-mtp
+      - id: Qwen4-35B-A3B-Uncensored-oQ4e-MTP
         contextWindow: {ctx}
         maxTokens: 16384
         reasoning: True
@@ -253,7 +233,7 @@ EOF
 fi
 
 step "Start + validate"
-omlx-model start
+qwen4 start
 sleep 5
 # first request triggers Splash load + staging (~40s cold)
 echo "warming (loads Splash)…"
@@ -263,5 +243,5 @@ curl -s -m 300 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
   | python3 -c "import json,sys; r=json.load(sys.stdin); print('reply:', r['choices'][0]['message'].get('content','')[:60] or '(thinking)', '| expected: 391')"
 echo
 echo "DONE. Stack: Splash engine | ${CTX} ctx | ${SPLASH_MAX_GB}GB Splash budget | ${GUARD_CEILING_GB}GB guard | :${PORT}"
-echo "omp model: local-omlx/Qwen4-35B-A3B-oQ4e-mtp  (set as default in ~/.omp/agent/config.yml)"
+echo "omp model: local-omlx/Qwen4-35B-A3B-Uncensored-oQ4e-MTP  (set as default in ~/.omp/agent/config.yml)"
 echo "Verify in a NEW omp session (config is read at session start)."

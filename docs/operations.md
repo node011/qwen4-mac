@@ -3,20 +3,20 @@
 ## CLIs
 
 ```bash
-omlx-model start     # start oMLX + Splash (serves on http://127.0.0.1:9090/v1)
-omlx-model status    # shows model, context, port
-omlx-model stop
-omlx-model logs      # tail -f the server log
+qwen4 start     # start oMLX + Splash (serves on http://127.0.0.1:9090/v1)
+qwen4 status    # shows model, context, memory, port
+qwen4 stop
+qwen4 logs      # tail -f the server log
 ```
 
-oMLX auto-starts at login via brew services; `omlx-model start` is only needed after a
+oMLX auto-starts at login via brew services; `qwen4 start` is only needed after a
 stop or a boot where the service didn't come up.
 
 ## Model ids
 
 ```
-Qwen4-35B-A3B-oQ4e-mtp        # the main model (262144 ctx) — use this one
-Qwen4-35B-A3B-Dflash2         # the draft model; appears in /v1/models, never select it
+Qwen4-35B-A3B-Uncensored-oQ4e-MTP   # the main model (262144 ctx) — use this one
+Qwen4-35B-A3B-Dflash2               # the draft model; appears in /v1/models, never select it
 ```
 
 ## What normal looks like
@@ -54,7 +54,7 @@ cache. Resident budget scales with `splash_max_memory_gb` if you need more in RA
 the model dir was re-downloaded. Re-run `./llm-setup.sh` — every step is idempotent and
 it will rebuild only what's missing.
 
-**Garbage/corrupted model output** — tokenizer-compat problem. Verify:
+**Garbage/corrupted model output** — tokenizer-compat problem (only possible on the original mlx-community model that needs the hand-built conversion). Verify:
 `python3 -c "from tokenizers import Tokenizer; t=Tokenizer.from_file('<model>/tokenizer-compat/tokenizer.json'); print(t.decode(t.encode('hello world').ids))"`
 If it doesn't roundtrip, re-run step 5 of the setup script.
 
@@ -69,7 +69,7 @@ Provider `local-omlx` is registered by the script:
 local-omlx:
   baseUrl: http://127.0.0.1:9090/v1
   models:
-    - id: Qwen4-35B-A3B-oQ4e-mtp
+    - id: Qwen4-35B-A3B-Uncensored-oQ4e-MTP
       contextWindow: 262144
       maxTokens: 16384
       reasoning: True
@@ -77,7 +77,7 @@ local-omlx:
 ```
 
 Set as default in `~/.omp/agent/config.yml`:
-`default: local-omlx/Qwen4-35B-A3B-oQ4e-mtp:low`. Config is read at session start —
+`default: local-omlx/Qwen4-35B-A3B-Uncensored-oQ4e-MTP:low`. Config is read at session start —
 new sessions only.
 
 ## Reverting

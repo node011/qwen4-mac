@@ -1,11 +1,23 @@
 # qwen4-mac
 
-Run **Qwen4-35B-A3B** (262k context, ~104 tok/s) on a 36 GB Apple Silicon Mac — with full app headroom.
+Run **Qwen4-35B-A3B-Uncensored** (262k context, ~104 tok/s) on a 36 GB Apple Silicon Mac — with full app headroom.
 
 This is the setup that survived the memory war. The naive path (oMLX's default MLX engine) pins
 ~22 GB of weights Metal-resident and hits the memory guard at ~50k context. The working path
-serves the model through **oMLX + the Splash engine**, which streams weights and the 11.5 GB
+serves the **abliterated (uncensored) Chungulus oQ4e-MTP build** through **oMLX + the Splash engine**, which streams weights and the 11.5 GB
 PLE n-gram table from SSD and pins RAM at a budget you choose.
+
+## Model choice: uncensored (abliterated)
+
+The stack now defaults to `Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP` — an abliterated
+build with the identical oQ4e-MTP quant layout (3260/3260 tensors match the mlx-community
+original). Why: the censored model doesn't hard-refuse exploit work, it burns its output
+budget on compliance preambles that truncate PoCs mid-build — measured on RCE/command-injection
+prompts during authorized testing. The uncensored build delivers the vulnerable pattern plus
+the fix directly.
+
+Both models are drop-in interchangeable: change `MODEL_REPO`/`MODEL_ID` at the top of
+`llm-setup.sh` to the mlx-community originals if you want the censored variant.
 
 ## Results (M4 Max, 36 GB)
 
@@ -36,18 +48,17 @@ cd qwen4-mac
 2. Installs **oMLX HEAD** — stable 0.8.5 predates Qwen4-on-Splash support
    (needs [jundot/omlx#5928](https://github.com/jundot/omlx/pull/5928) + [#6069](https://github.com/jundot/omlx/pull/6069));
    the script verifies the support marker and refuses to continue without it
-3. Downloads `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` + the `RadixArk/Qwen4-35B-A3B-Dflash2`
+3. Downloads `Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP` + the `RadixArk/Qwen4-35B-A3B-Dflash2`
    draft, with corrupt-stub size checks on every file (Xet CDN occasionally serves
    "Entry not found" placeholders — never trust a 15-byte chat template)
-4. **Builds `tokenizer.json` from `tiktoken.model`** — Qwen4 ships no HF fast tokenizer, and
-   Splash requires one. Converted via transformers' `TikTokenConverter` with Qwen4's exact
-   pre-tokenizer regex + ByteLevel pre_tokenizer/decoder + special tokens, roundtrip-asserted
-   before install
-5. Pulls the real `chat_template.jinja` (the oQ4e repo doesn't ship one)
+4. **Tokenizer setup** — the uncensored repo ships a ready, roundtrip-validated `tokenizer-compat/`;
+   the script verifies it and neutralizes the custom-code auto_map (the original mlx-community
+   repo ships no tokenizer.json — see git history for the hand-built TikTokenConverter path)
+5. Uses the repo's real `chat_template.jinja` (the original mlx-community oQ4e repo doesn't ship one)
 6. Writes the validated config: Splash engine, 18 GB budget, custom 28 GB memory guard,
    262k context, port 9090
 7. Registers an `omlx-model` CLI (`start|stop|status|logs`) and an omp provider
-   (`local-omlx/Qwen4-35B-A3B-oQ4e-mtp`)
+   (`local-omlx/Qwen4-35B-A3B-Uncensored-oQ4e-MTP`)
 
 ## Tuning per machine
 
@@ -74,8 +85,8 @@ OpenAI-compatible endpoint:
 
 ```bash
 cd benchmark
-python3 run_any_model.py --base-url http://127.0.0.1:9090/v1 --model Qwen4-35B-A3B-oQ4e-mtp
-python3 score.py answers-Qwen4-35B-A3B-oQ4e-mtp.jsonl
+python3 run_any_model.py --base-url http://127.0.0.1:9090/v1 --model Qwen4-35B-A3B-Uncensored-oQ4e-MTP
+python3 score.py answers-Qwen4-35B-A3B-Uncensored-oQ4e-MTP.jsonl
 ```
 
 The `--model` id must match `/v1/models` exactly. Random baseline: 25%.
