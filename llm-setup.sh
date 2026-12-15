@@ -6,7 +6,7 @@
 #
 # What this builds:
 #   1. oMLX (HEAD build — carries Qwen4-on-Splash support, PRs #5928 + #6069)
-#   2. Splash 1.7.7 engine (incoai/tap/splash)
+#   2. Splash 1.8.2 engine (incoai/tap/splash) — requires M3/M4 (GPU Family 9+)
 #   3. Qwen4-35B-A3B-Uncensored MLX oQ4e-MTP model + DFlash2 draft (HuggingFace, ~34 GB)
 #   4. Tokenizer setup (the uncensored repo ships a ready tokenizer-compat — validated, not converted)
 #   5. oMLX settings: Splash engine, 18 GB budget, custom 28 GB guard, port 9090, 262k ctx
@@ -21,6 +21,28 @@
 #
 # Requires: Homebrew, HF token (in ~/.cache/huggingface/token or exported as HF_TOKEN).
 set -euo pipefail
+
+# ── Hardware preflight ────────────────────────────────────────────────────────
+# Splash requires Apple GPU Family 9 (M3 / M4). M1 and M2 will fail at runtime.
+GPU_FAMILY=$(system_profiler SPDisplaysDataType 2>/dev/null | awk '/Metal Family:/{print $NF}')
+CHIP=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "unknown")
+RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+
+if [[ "$GPU_FAMILY" =~ ^[0-8]$ ]] || echo "$CHIP" | grep -qE "M1|M2"; then
+  echo "ERROR: This setup requires an M3 or M4 chip (Apple GPU Family 9+)."
+  echo "       Detected: $CHIP (GPU Family ${GPU_FAMILY:-unknown})"
+  echo "       Splash will not start on this hardware."
+  echo ""
+  echo "       For M1/M2 or 32 GB Macs: see docs/m1-setup.md"
+  exit 1
+fi
+
+if [ "$RAM_GB" -lt 36 ]; then
+  echo "WARNING: This Mac has ${RAM_GB} GB RAM. The 35B model needs 36 GB."
+  echo "         Continuing — but reduce SPLASH_MAX_GB below if you hit guard errors."
+  echo "         (For 32 GB machines the model won't fit at all — see docs/m1-setup.md)"
+fi
+# ─────────────────────────────────────────────────────────────────────────────
 
 # ── tune per machine ─────────────────────────────────────────────────────────
 SPLASH_MAX_GB=18      # Splash RAM budget (18 on 36GB; ~12-14 on 24GB machines)
