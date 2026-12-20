@@ -45,7 +45,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── tune per machine ─────────────────────────────────────────────────────────
-SPLASH_MAX_GB=18      # Splash RAM budget (18 on 36GB; ~12-14 on 24GB machines)
+SPLASH_MAX_GB=22      # Splash RAM budget (22 on 36GB — required for oMLX 0.8.7 DFlash2 ceiling math; ~14 on 24GB machines)
 GUARD_CEILING_GB=28   # oMLX memory guard custom ceiling (28 on 36GB; ~20 on 24GB)
 CTX=262144            # context window (262144 validated; up to 1048576 native)
 PORT=9090
@@ -66,20 +66,32 @@ step "2/7 Splash engine"
 brew install incoai/tap/splash 2>/dev/null || true
 splash --version
 
-step "3/7 oMLX (HEAD build — required: Qwen4 Splash support)"
-# The stable 0.8.5 formula predates Qwen4-on-Splash (PR #5928). HEAD has it.
-if ! brew list --versions jundot/omlx/omlx >/dev/null 2>&1; then
-  brew install --HEAD jundot/omlx/omlx
-else
-  # already installed: verify Qwen4 splash support, else rebuild as HEAD
-  if ! grep -q "_QWEN4_FAMILY" /opt/homebrew/opt/omlx/libexec/lib/python3*/site-packages/omlx/engine/splash.py 2>/dev/null; then
-    brew uninstall jundot/omlx/omlx || true
-    brew install --HEAD jundot/omlx/omlx
-  fi
+step "3/7 oMLX 0.8.7 (DMG install — stable release with Qwen4 Splash support)"
+# 0.8.7 ships as a DMG (no brew bottle, no Xcode needed). The brew formula
+# requires full Xcode.app to compile — the DMG is the correct install path.
+OMLX_DMG_URL="https://github.com/jundot/omlx/releases/download/v0.8.7/oMLX-0.8.7-macos26-27.dmg"
+OMLX_CLI="/Applications/oMLX.app/Contents/MacOS/omlx-cli"
+if [ ! -f "$OMLX_CLI" ] || ! "$OMLX_CLI" --version 2>/dev/null | grep -q "0.8.7"; then
+  echo "  Downloading oMLX 0.8.7 DMG (~387 MB)..."
+  curl -sL -m 600 "$OMLX_DMG_URL" -o /tmp/omlx-0.8.7.dmg
+  hdiutil attach /tmp/omlx-0.8.7.dmg -quiet -nobrowse -mountpoint /Volumes/oMLX087
+  cp -R /Volumes/oMLX087/oMLX.app /Applications/
+  hdiutil detach /Volumes/oMLX087 -quiet
+  rm /tmp/omlx-0.8.7.dmg
 fi
-grep -q "_QWEN4_FAMILY" /opt/homebrew/opt/omlx/libexec/lib/python3*/site-packages/omlx/engine/splash.py \
-  || { echo "ERROR: installed oMLX lacks Qwen4 Splash support (need HEAD)"; exit 1; }
+ln -sf "$OMLX_CLI" /opt/homebrew/bin/omlx
+omlx --version
 omlx stop >/dev/null 2>&1 || true
+
+step "3b/7 iogpu wired limit — persistent via LaunchDaemon (required for DFlash2 on 0.8.7)"
+# oMLX 0.8.7 reads max_recommended_working_set_size; without raising it, DFlash2
+# draft speculation is disabled and speed drops from ~104 to ~53 tok/s.
+PLIST_DST="/Library/LaunchDaemons/com.local.iogpu-wired-limit.plist"
+if [ ! -f "$PLIST_DST" ]; then
+  sudo cp "$(dirname "$0")/com.local.iogpu-wired-limit.plist" "$PLIST_DST"
+  sudo launchctl load "$PLIST_DST"
+fi
+sudo sysctl iogpu.wired_limit_mb=33792
 
 step "4/7 Download models (~35 GB total)"
 mkdir -p "$MODELS_DIR"
