@@ -6,7 +6,7 @@ Run **Qwen4-35B-A3B-Uncensored** (262k context, ~104 tok/s) on a **36 GB M3/M4 A
 > This stack uses [Splash](https://github.com/incoai/splash) for SSD weight streaming. Splash requires Apple GPU Family 9 (M3+). M1 and M2 chips (GPU Family 7/8) will get a hard error at startup:
 > `Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 or newer`
 > The 35B model also requires a 36 GB machine — a 32 GB Mac's Metal ceiling (~25 GB) is too small to load it even without streaming.
-> **On M1/M2 or 32 GB machines, see [docs/m1-setup.md](docs/m1-setup.md) for a compatible alternative stack.**
+> **On M1/M2 or 32 GB machines, see [m1pro/README.md](m1pro/README.md) for a compatible alternative stack.**
 
 This is the setup that survived the memory war. The naive path (oMLX's default MLX engine) pins
 ~22 GB of weights Metal-resident and hits the memory guard at ~50k context. The working path

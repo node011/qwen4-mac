@@ -1,5 +1,8 @@
 # M1 / M2 Mac setup (32 GB)
 
+> **Automated:** `./m1pro/setup.sh` runs the whole Option A stack end-to-end (idempotent).
+> The steps below are the same thing, manual, with the explanations.
+
 The main `llm-setup.sh` does **not** work on M1/M2 — two hard blockers:
 
 | Blocker | Detail |

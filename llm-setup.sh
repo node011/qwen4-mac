@@ -33,14 +33,14 @@ if [[ "$GPU_FAMILY" =~ ^[0-8]$ ]] || echo "$CHIP" | grep -qE "M1|M2"; then
   echo "       Detected: $CHIP (GPU Family ${GPU_FAMILY:-unknown})"
   echo "       Splash will not start on this hardware."
   echo ""
-  echo "       For M1/M2 or 32 GB Macs: see docs/m1-setup.md"
+  echo "       For M1/M2 or 32 GB Macs: see m1pro/README.md"
   exit 1
 fi
 
 if [ "$RAM_GB" -lt 36 ]; then
   echo "WARNING: This Mac has ${RAM_GB} GB RAM. The 35B model needs 36 GB."
   echo "         Continuing — but reduce SPLASH_MAX_GB below if you hit guard errors."
-  echo "         (For 32 GB machines the model won't fit at all — see docs/m1-setup.md)"
+  echo "         (For 32 GB machines the model won't fit at all — see m1pro/README.md)"
 fi
 # ─────────────────────────────────────────────────────────────────────────────
 
