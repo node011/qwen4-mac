@@ -6,7 +6,24 @@ Run **Qwen4-35B-A3B-Uncensored** (262k context, ~104 tok/s) on a **36 GB M3/M4 A
 > This stack uses [Splash](https://github.com/incoai/splash) for SSD weight streaming. Splash requires Apple GPU Family 9 (M3+). M1 and M2 chips (GPU Family 7/8) will get a hard error at startup:
 > `Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 or newer`
 > The 35B model also requires a 36 GB machine — a 32 GB Mac's Metal ceiling (~25 GB) is too small to load it even without streaming.
-> **On M1/M2 or 32 GB machines, see [m1pro/README.md](m1pro/README.md) for a compatible alternative stack.**
+> **On M1/M2 or 32 GB machines, use the [`m1pro/`](m1pro/) folder** — a separate stack:
+> [m1pro/README.md](m1pro/README.md) (plan) + `./m1pro/setup.sh` (automated).
+> It runs the same uncensored Qwen4-35B model as oQ2.5e through oMLX's **native MLX engine**
+> (no Splash), targeting 128k context at ~35-50 tok/s on an M1 Pro 32 GB.
+> 32 GB configs must lower the ceiling/wired limit and may need 64k context.
+>
+> | | M3/M4 36 GB (this README) | M1/M2 32 GB ([m1pro/](m1pro/)) |
+> |---|---|---|
+> | Engine | Splash 1.7.7 (SSD streaming + DFlash2) | oMLX 0.8.7 native MLX |
+> | Model | Chungulus Uncensored oQ4e-MTP (~34 GB) | studio-rizi Uncensored oQ2.5e-MTP (~28 GB) |
+> | Context | 262k | 128k target (64k fallback) |
+> | Wired limit | 33 GB persistent | 26 GB persistent |
+> | Guard ceiling | 28 GB | 24 GB |
+>
+> Run on the MacBook: `git clone https://github.com/node011/qwen4-mac && ./qwen4-mac/m1pro/setup.sh`
+>
+> The M1 Pro setup is a plan (not hardware-tested here) — details, Option B (Inkling-2-Mini 26B,
+> ~14 GB) and tuning fallbacks are in [m1pro/README.md](m1pro/README.md).
 
 This is the setup that survived the memory war. The naive path (oMLX's default MLX engine) pins
 ~22 GB of weights Metal-resident and hits the memory guard at ~50k context. The working path
@@ -100,7 +117,8 @@ The `--model` id must match `/v1/models` exactly. Random baseline: 25%.
 ## Layout
 
 ```
-llm-setup.sh        # the whole setup, one idempotent script
+llm-setup.sh        # the whole setup, one idempotent script (M3/M4, Splash)
+m1pro/              # M1/M2 32 GB stack: README.md (plan) + setup.sh (automated)
 mem-monitor.sh      # live memory sampler (free%, Splash footprint, swap) for session monitoring
 benchmark/          # 293-question webapp-pentest benchmark + runner + scorer
 docs/
