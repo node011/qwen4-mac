@@ -27,7 +27,7 @@ Qwen4-35B-A3B-Dflash2               # the draft model; appears in /v1/models, ne
 | 35k+ new-context prefill (turn 1, post-restart) | 10–30s |
 | 100k+ deep prefill | 27–50s (KV past ~254k reads from SSD) |
 
-Memory: Splash pinned at the budget (18 GB), system ~30% free. The oMLX guard log may
+Memory: Splash pinned at the budget (22 GB), system ~30% free. The oMLX guard log may
 show `Memory pressure level: ok -> soft` cycling — that's normal breathing, not a fault.
 
 ## Monitoring memory during a session
@@ -58,8 +58,9 @@ it will rebuild only what's missing.
 `python3 -c "from tokenizers import Tokenizer; t=Tokenizer.from_file('<model>/tokenizer-compat/tokenizer.json'); print(t.decode(t.encode('hello world').ids))"`
 If it doesn't roundtrip, re-run step 5 of the setup script.
 
-**oMLX updated and lost Qwen4 Splash support** — you're on a stable build that predates
-it. `brew uninstall jundot/omlx/omlx && brew install --HEAD jundot/omlx/omlx`.
+**oMLX updated and lost Qwen4 Splash support** — install the DMG release instead
+(`oMLX-0.8.9-macos26-27.dmg`; brew formula needs full Xcode). Keep `iogpu.wired_limit_mb=33792`
+active (LaunchDaemon `com.local.iogpu-wired-limit.plist`) or DFlash2 drops out and speed falls to ~53 tok/s.
 
 ## omp integration
 

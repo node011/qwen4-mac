@@ -1,7 +1,6 @@
 # M1 / M2 Mac setup (32 GB)
 
-> **Automated:** `./m1pro/setup.sh` runs the whole Option A stack end-to-end (idempotent).
-> The steps below are the same thing, manual, with the explanations.
+> **Automated:** `./m1pro/setup.sh` runs the whole stack end-to-end (idempotent).
 
 The main `llm-setup.sh` does **not** work on M1/M2 — two hard blockers:
 
@@ -11,103 +10,103 @@ The main `llm-setup.sh` does **not** work on M1/M2 — two hard blockers:
 | **35B oQ4e checkpoint exceeds Metal ceiling** | The oQ4e-MTP checkpoint is ~34 GB. macOS caps Metal allocation at ~25 GB on a 32 GB machine |
 
 Note: **M1 Pro was sold with 16 or 32 GB only — there is no 36 GB M1 Pro.** The guide below
-targets 32 GB. A 16 GB M1 Pro cannot run the 35B model at any quant — use Option B with a
-smaller model.
+targets 32 GB. A 16 GB M1 Pro cannot run the full 35B model — use the 192-expert REAP192 Cyber build.
 
-What you *can* get on M1 Pro: the **same uncensored Qwen4-35B-A3B model** at a smaller quant
-(oQ2.5e) through oMLX's **native MLX engine** (no Splash). Less context (128k vs 262k) and
-~2-3× slower decode than the M4 Max, but the same model family and no refusals.
+## Option A — Qwen4-REAP192-Cyber (mlx-lm, Apple MLX)
 
-## Option A — Qwen4-35B-A3B Uncensored oQ2.5e (native MLX engine)
+The M1 Pro stack now runs `rezraf/Qwen4-REAP192-Cyber-MLX-4bit` — a 192-expert (256→192, -25% MoE)
+Cyber security fine-tune with Frozen-GDN anti-loop recovery training.
 
 | Metric | Value (M1 Pro 32 GB) |
 |---|---|
-| Model | `studio-rizi/Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp` |
-| Disk | ~28 GB (512 GB SSD is fine) |
-| Metal resident | ~16 GB (PLE table streams from SSD via `qwen4_ple_ssd_offload`) |
-| Context | **131,072** target (KV ~3.3 GB @ 100k) — drop to 65,536 if the guard rejects |
-| Speed | ~35-50 tok/s with DFlash2 draft (`RadixArk/Qwen4-35B-A3B-Dflash2`) |
-| Censorship | uncensored (abliterated) |
-| Splash needed | ❌ — standard MLX engine, works on M1/M2/M3/M4 |
+| Model | `rezraf/Qwen4-REAP192-Cyber-MLX-4bit` |
+| Disk | ~38 GB (25.3 GB shards + 12.8 GB PLE on SSD) |
+| Metal resident | **~23.5 GiB** (PLE streams from SSD via mmap) |
+| Context | **65,536** default — raise to 131,072 if memory allows |
+| Speed | ~35–50 tok/s (Apple MLX Metal, no DFlash2 on this engine) |
+| Engine | **mlx-lm** (Apple MLX framework, no Splash, no oMLX needed) |
+| Security benchmarks | SecBench EN **81%** · Rook-SecOps **93.5%** · Sigma **6/6** · **0/12 loops** |
+| Expert quality retained | **92.25% saliency mass** (REAP pruning from 256 experts) |
+| Splash needed | ❌ — standard Apple MLX, works on M1/M2/M3/M4 |
 
-### 1. Install oMLX 0.8.7 via DMG (brew formula needs full Xcode)
+### 1. Install mlx-lm
+
+No Xcode, no oMLX DMG needed. `uv` installs it in seconds:
 
 ```bash
-curl -sL -o /tmp/omlx-0.8.7.dmg \
-  https://github.com/jundot/omlx/releases/download/v0.8.7/oMLX-0.8.7-macos26-27.dmg
-hdiutil attach /tmp/omlx-0.8.7.dmg -quiet -nobrowse -mountpoint /Volumes/oMLX087
-cp -R /Volumes/oMLX087/oMLX.app /Applications/
-hdiutil detach /Volumes/oMLX087 -quiet && rm /tmp/omlx-0.8.7.dmg
-ln -sf /Applications/oMLX.app/Contents/MacOS/omlx-cli /opt/homebrew/bin/omlx
-omlx --version   # 0.8.7
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+uv tool install mlx-lm --upgrade
+uv tool install "huggingface_hub[cli]" --upgrade
+pip install --upgrade tiktoken   # required by Qwen4 tokenizer
 ```
 
-macOS 15 (Sequoia): use the `macos15-sequoia` DMG URL instead.
+Verify: `python3 -m mlx_lm.server --help` should print usage.
 
 ### 2. Raise the GPU wired limit (persistent)
 
-On a 32 GB Mac the default Metal ceiling is ~21 GB — not enough for the weights + KV.
-This sysctl raises it (also lets oMLX's DFlash2 draft load):
+On 32 GB the default Metal ceiling is ~21 GB — the REAP192 model needs 23.5 GiB resident.
 
 ```bash
 echo 'iogpu.wired_limit_mb=26624' | sudo tee -a /etc/sysctl.conf
 sudo sysctl iogpu.wired_limit_mb=26624
 ```
 
-(26 GB wired on a 32 GB machine leaves ~6 GB for macOS + apps. If the system gets sluggish,
-lower to 24576.)
+26 GB wired leaves ~6 GB for macOS. If sluggish, lower to 24576.
 
-### 3. Download the model + draft
+### 3. Download model (~38 GB total)
 
 ```bash
 TOKEN=$(cat ~/.cache/huggingface/token)
-MODEL_DIR=~/.omlx/models/Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp
-DRAFT_DIR=~/.omlx/models/Qwen4-35B-A3B-Dflash2
-mkdir -p "$MODEL_DIR" "$DRAFT_DIR"
-# model: all files are public; plain curl avoids the Xet stub issue
-curl -sL -H "Authorization: Bearer $TOKEN" \
-  "https://huggingface.co/studio-rizi/Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp/resolve/main/<file>" \
-  -o "$MODEL_DIR/<file>"   # repeat for every file in the repo (config, tokenizer*, chat_template, shards)
-# draft:
-curl -sL -H "Authorization: Bearer $TOKEN" \
-  "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors" \
-  -o "$DRAFT_DIR/model.safetensors"
-curl -sL -H "Authorization: Bearer $TOKEN" \
-  "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json" \
-  -o "$DRAFT_DIR/config.json"
+MODEL_DIR=~/.mlx/models/Qwen4-REAP192-Cyber-MLX-4bit
+mkdir -p "$MODEL_DIR"
+
+# config + tokenizer files
+for f in config.json generation_config.json chat_template.jinja \
+          tokenizer.json tokenizer_config.json tiktoken.model \
+          EXTERNAL_PLE.json ple-store.json \
+          preprocessor_config.json processor_config.json \
+          processing_qwen4.py encoding_qwen4.py qwen4_detector.py \
+          tokenization_qwen4.py model.safetensors.index.json; do
+  curl -fL --retry 3 -H "Authorization: Bearer $TOKEN" \
+    "https://huggingface.co/rezraf/Qwen4-REAP192-Cyber-MLX-4bit/resolve/main/$f" \
+    -o "$MODEL_DIR/$f"
+done
+
+# 6 safetensors shards (~25.3 GB)
+for i in 1 2 3 4 5 6; do
+  SHARD="model-0000${i}-of-00006.safetensors"
+  curl -fL --retry 3 -m 7200 -H "Authorization: Bearer $TOKEN" \
+    "https://huggingface.co/rezraf/Qwen4-REAP192-Cyber-MLX-4bit/resolve/main/$SHARD" \
+    -o "$MODEL_DIR/$SHARD"
+done
+
+# PLE n-gram table — 12.8 GB, stays on SSD (mmap at runtime, never loads into RAM)
+curl -fL --retry 3 -m 7200 -H "Authorization: Bearer $TOKEN" \
+  "https://huggingface.co/rezraf/Qwen4-REAP192-Cyber-MLX-4bit/resolve/main/ple-q4.rows" \
+  -o "$MODEL_DIR/ple-q4.rows"
 ```
 
-Or via `huggingface_hub.snapshot_download(repo_id=..., local_dir=...)` — verify each shard is
-non-zero afterwards (Xet CDN occasionally serves truncated stubs).
+Verify each shard > 1 MB after download (Xet CDN occasionally serves truncated stubs).
 
-### 4. oMLX settings
+### 4. Start the server
 
-`~/.omlx/settings.json`:
-
-```json
-{
-  "server": { "port": 9090 },
-  "memory": {
-    "memory_guard_tier": "custom",
-    "memory_guard_custom_ceiling_gb": 24.0
-  }
-}
+```bash
+python3 -m mlx_lm.server \
+  --model ~/.mlx/models/Qwen4-REAP192-Cyber-MLX-4bit \
+  --port 9090 \
+  --max-tokens 65536 \
+  --trust-remote-code
 ```
 
-`~/.omlx/model_settings.json` → `models`:
+Or use the `qwen4-cyber` CLI installed by `setup.sh`:
 
-```json
-"Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp": {
-  "max_context_window": 131072,
-  "qwen4_ple_ssd_offload": true,
-  "dflash_draft_model": "/Users/<you>/.omlx/models/Qwen4-35B-A3B-Dflash2",
-  "mtp_enabled": true,
-  "trust_remote_code": true
-}
+```bash
+qwen4-cyber start    # start server in background
+qwen4-cyber status   # check running
+qwen4-cyber stop     # stop
+qwen4-cyber logs     # tail logs
 ```
-
-No `external_engine` — leave it unset so oMLX uses the native MLX engine (Splash will not
-run on M1).
 
 ### 5. Register in omp
 
@@ -118,55 +117,47 @@ local-omlx:
   type: openai
   baseUrl: http://127.0.0.1:9090/v1
   models:
-    - id: Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp
-      contextWindow: 131072
+    - id: Qwen4-REAP192-Cyber-MLX-4bit
+      contextWindow: 65536
 ```
 
-### 6. Start and verify
+### 6. Verify
 
 ```bash
-/Applications/oMLX.app/Contents/MacOS/omlx-cli start
-sleep 20
-curl -s http://127.0.0.1:9090/v1/models | python3 -c "import json,sys; print([m['id'] for m in json.load(sys.stdin)['data']])"
+curl -s http://127.0.0.1:9090/v1/models | python3 -c \
+  "import json,sys; print([m['id'] for m in json.load(sys.stdin)['data']])"
+# → ['Qwen4-REAP192-Cyber-MLX-4bit']
+
+curl -s -X POST http://127.0.0.1:9090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen4-REAP192-Cyber-MLX-4bit","messages":[{"role":"user","content":"17*23?"}],"max_tokens":10,"temperature":0}' \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+# → 391
 ```
 
-### Tuning if the guard rejects
+### Tuning
 
-- `max_context_window`: 131072 → 65536 → 32768 (each step frees ~2-3 GB of KV)
-- `memory_guard_custom_ceiling_gb`: 24 → 22 (matches a lower wired limit)
-- `iogpu.wired_limit_mb`: keep below ~75% of physical RAM
+- **Context too large (guard rejects):** lower `--max-tokens` to 32768
+- **Sluggish system:** lower wired limit to `iogpu.wired_limit_mb=24576`
+- **Speed:** ~35–50 tok/s is normal for M1 Pro bandwidth (~200 GB/s vs M4 Max's ~546 GB/s)
 
-Expected speed note: M1 Pro memory bandwidth is ~200 GB/s vs ~546 GB/s on M4 Max. The same
-MLX-engine config that does ~100 tok/s on M4 Max lands around ~35-50 tok/s on M1 Pro.
+## Option B — Inkling-2-Mini (lighter, faster, ~14 GB)
 
-## Option B — Inkling-2-Mini 26B abliterated (lighter, faster)
+If 65k context is not needed or REAP192 feels tight, `strata-engine/Inkling-2-Mini-Strata`
+fits with 14 GB resident and decodes faster on M1 via Strata Metal.
 
-If 128k context is not needed, or the 35B at oQ2.5e feels tight/slow, Inkling-2-Mini fits
-with a lot of headroom (~14 GB Metal) and decodes faster on M1.
-
-| Metric | Value |
-|---|---|
-| Model | `mr-andrey-isachenko/Tenet-Inkling-2-Mini-26B-A3B-Abliterated-Unslop-v3-MLX-4bit` |
-| RAM | ~14 GB Metal (25 GB ceiling, 11 GB headroom) |
-| Context | 32,768 tokens (may go higher — check the model card) |
-| Speed | ~35-55 tok/s on M1 Pro |
-| Censorship | abliterated + de-slopped |
-| Splash needed | ❌ — standard MLX engine |
-
-Setup is the same as Option A except the model id and no `dflash_draft_model`:
-
-```json
-"Inkling-2-Mini-26B-Abliterated-4bit": {
-  "max_context_window": 32768,
-  "memory_guard_tier": "balanced"
-}
+```bash
+curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh \
+  -o install.sh && sh install.sh
+strata launch --family inkling-2-mini --model SQ-10
 ```
 
 ## What is NOT possible on M1 Pro (vs the M4 Max stack)
 
 | M4 Max 36 GB stack | M1 Pro 32 GB reality |
 |---|---|
-| Splash SSD streaming, 18-22 GB budget | ❌ Splash needs GPU Family 9 (M3+) |
-| 262,144 ctx | ~131k best-case with oQ2.5e (KV spills impossible without Splash) |
-| ~88-104 tok/s | ~35-50 tok/s (bandwidth-bound) |
-| PLE table ~11.5 GB SSD-streamed | Possible via `qwen4_ple_ssd_offload` in MLX engine |
+| Splash SSD streaming, oMLX engine | ❌ Splash needs GPU Family 9 (M3+) |
+| 262,144 ctx | 65,536 default (raise to 131,072 if memory permits) |
+| ~104 tok/s (DFlash2 speculative) | ~35–50 tok/s (bandwidth-bound, no DFlash2 on mlx-lm) |
+| oQ4e-MTP format (~34 GB resident) | ❌ exceeds Metal ceiling; REAP192 at 23.5 GiB fits |
+| PLE streamed via oMLX SSD offload | ✅ same via mlx-lm mmap (`ple-q4.rows`) |

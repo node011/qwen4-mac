@@ -1,210 +1,267 @@
 #!/usr/bin/env bash
-# m1pro/setup.sh — M1/M2 Apple Silicon stack: Qwen4-35B-A3B Uncensored oQ2.5e on oMLX native MLX engine.
+# m1pro/setup.sh — M1/M2 Apple Silicon stack: Qwen4-REAP192-Cyber on mlx-lm.
 #
-# Target: M1 Pro 32 GB (the main llm-setup.sh needs Splash → GPU Family 9 → M3/M4 only).
+# Target:  M1/M2 Mac 32 GB (the main llm-setup.sh needs Splash → GPU Family 9 → M3/M4 only).
+# Model:   rezraf/Qwen4-REAP192-Cyber-MLX-4bit
+#          192-expert pruned Qwen4-35B-A3B with Cyber security fine-tune baked in.
+#          23.5 GiB resident + 12.8 GiB PLE streamed from SSD = fits 32 GB.
+#          Benchmarks: SecBench EN 81% · Rook-SecOps 93.5% · Sigma 6/6 · 0/12 loops.
+#
 # What this builds:
-#   1. oMLX 0.8.7 (DMG install — brew formula requires full Xcode)
-#   2. iogpu wired limit 26 GB (persistent) — needed for weights + KV on 32 GB
-#   3. Qwen4-35B-A3B-Uncensored oQ2.5e-MTP + DFlash2 draft (~29 GB disk)
-#   4. Tokenizer setup (repo ships tokenizer-compat; auto_map neutralized)
-#   5. oMLX settings: native MLX engine (NO Splash), 24 GB guard ceiling, 131072 ctx, port 9090
-#   6. omp registration: local-omlx provider
-#   7. qwen4 CLI (~/.local/bin)
+#   1. uv (Python package manager, faster than pip)
+#   2. mlx-lm (OpenAI-compatible server for MLX safetensors models)
+#   3. iogpu wired limit 26 GB (persistent) — needed to keep 23.5 GiB resident
+#   4. Qwen4-REAP192-Cyber-MLX-4bit safetensors + ple-q4.rows (~38 GB disk)
+#   5. qwen4-cyber CLI (~/.local/bin) — start/stop/status/logs
+#   6. omp provider registration (local-omlx)
 #
-# No Splash: M1/M2 are Apple GPU Family 7/8 — Splash requires Family 9 (M3+).
-# Expected on M1 Pro 32 GB: ~35-50 tok/s, ~128k ctx (reduce to 64k if the guard rejects).
+# Engine difference from main llm-setup.sh:
+#   main: oMLX + Splash (custom Metal kernels, M3/M4 only, ~104 tok/s)
+#   this: mlx-lm (Apple's MLX framework, M1+ compatible, ~35-50 tok/s)
 #
-# Requires: Homebrew, HF token (in ~/.cache/huggingface/token or HF_TOKEN).
+# Requires: Homebrew, Python 3.11+, HF token.
 set -euo pipefail
 
 # ── Hardware preflight ────────────────────────────────────────────────────────
 CHIP=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "unknown")
 RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-if ! echo "$CHIP" | grep -qE "M1|M2"; then
-  echo "NOTE: this script targets M1/M2. Detected: $CHIP — the main llm-setup.sh (Splash) may be the right script."
+if echo "$CHIP" | grep -qE "M3|M4|M5"; then
+  echo "NOTE: M3/M4/M5 detected ($CHIP). The main llm-setup.sh (Splash + oMLX) gives"
+  echo "      ~104 tok/s vs ~35-50 here. Run ./llm-setup.sh instead unless you want"
+  echo "      the Cyber model specifically on this engine."
 fi
 if [ "$RAM_GB" -lt 24 ]; then
-  echo "ERROR: needs >= 24 GB RAM for the 35B model (detected ${RAM_GB} GB). Use a smaller model."
+  echo "ERROR: needs >= 24 GB RAM (detected ${RAM_GB} GB). 16 GB machines cannot hold the REAP192 model."
   exit 1
 fi
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── tune per machine ─────────────────────────────────────────────────────────
-GUARD_CEILING_GB=24   # memory guard custom ceiling (24 on 32 GB; ~18 on 24 GB)
 WIRED_LIMIT_MB=26624  # iogpu.wired_limit_mb — 26 GB wired on 32 GB (~6 GB left for macOS)
-CTX=131072            # context window (drop to 65536 / 32768 if the guard rejects)
+CTX=65536             # context window; 65536 is safe on 32 GB, raise to 131072 if memory permits
 PORT=9090
-MODEL_REPO="studio-rizi/Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp"
-MODEL_ID="Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp"
-MODELS_DIR="$HOME/.omlx/models"
+MODEL_REPO="rezraf/Qwen4-REAP192-Cyber-MLX-4bit"
+MODEL_ID="Qwen4-REAP192-Cyber-MLX-4bit"
+MODELS_DIR="$HOME/.mlx/models"
 # ─────────────────────────────────────────────────────────────────────────────
 
 TOKEN="${HF_TOKEN:-$(cat ~/.cache/huggingface/token 2>/dev/null || true)}"
-[ -z "$TOKEN" ] && { echo "ERROR: no HF token (set HF_TOKEN or put it in ~/.cache/huggingface/token)"; exit 1; }
+[ -z "$TOKEN" ] && { echo "ERROR: no HF token (set HF_TOKEN or ~/.cache/huggingface/token)"; exit 1; }
 
 step() { echo; echo "── $* ─────────────────────────────────"; }
 
-step "1/7 Homebrew deps"
-brew install -q python@3.11 2>/dev/null || true
+# ── download helper ───────────────────────────────────────────────────────────
+# Plain curl — avoids hf_transfer Xet CDN stubs (can serve <1KB placeholder files)
+dl() {
+  local repo="$1" file="$2" dest="$3"
+  mkdir -p "$dest"
+  local out="$dest/$(basename "$file")"
+  [ -f "$out" ] && { echo "  skip (exists): $file"; return; }
+  echo "  downloading $file ..."
+  curl -fL --retry 3 -m 7200 \
+    -H "Authorization: Bearer $TOKEN" \
+    "https://huggingface.co/$repo/resolve/main/$file" \
+    -o "$out"
+  local size
+  size=$(stat -f%z "$out" 2>/dev/null || stat -c%s "$out" 2>/dev/null || echo 0)
+  [ "$size" -lt 1000 ] && { echo "ERROR: $file corrupt ($size bytes) — Xet stub?"; exit 1; }
+}
+# ─────────────────────────────────────────────────────────────────────────────
 
-step "2/7 oMLX 0.8.7 (DMG install)"
-MACOS_MAJOR=$(sw_vers -productVersion | cut -d. -f1)
-if [ "$MACOS_MAJOR" -ge 26 ]; then OMLX_DMG="oMLX-0.8.7-macos26-27.dmg"; else OMLX_DMG="oMLX-0.8.7-macos15-sequoia.dmg"; fi
-OMLX_URL="https://github.com/jundot/omlx/releases/download/v0.8.7/$OMLX_DMG"
-OMLX_CLI="/Applications/oMLX.app/Contents/MacOS/omlx-cli"
-if [ ! -f "$OMLX_CLI" ] || ! "$OMLX_CLI" --version 2>/dev/null | grep -q "0.8.7"; then
-  echo "  Downloading $OMLX_DMG (~390 MB)..."
-  curl -sL -m 600 "$OMLX_URL" -o /tmp/omlx-0.8.7.dmg
-  hdiutil attach /tmp/omlx-0.8.7.dmg -quiet -nobrowse -mountpoint /Volumes/oMLX087
-  cp -R /Volumes/oMLX087/oMLX.app /Applications/
-  hdiutil detach /Volumes/oMLX087 -quiet
-  rm /tmp/omlx-0.8.7.dmg
+step "1/6 uv + mlx-lm"
+if ! command -v uv &>/dev/null; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 fi
-ln -sf "$OMLX_CLI" /opt/homebrew/bin/omlx
-omlx --version
-"$OMLX_CLI" stop >/dev/null 2>&1 || true
+# mlx-lm: Apple's official MLX inference library; also installs mlx, mlx-vlm deps
+uv tool install mlx-lm --upgrade 2>/dev/null || pip install --upgrade mlx-lm
+# huggingface_hub CLI for shard listing
+uv tool install "huggingface_hub[cli]" --upgrade 2>/dev/null || pip install --upgrade "huggingface_hub[cli]"
+# tiktoken required by Qwen4 tokenizer
+pip install --upgrade tiktoken 2>/dev/null || uv pip install tiktoken 2>/dev/null || true
+echo "mlx-lm: $(python3 -c 'import mlx_lm; print(mlx_lm.__version__)')"
 
-step "3/7 iogpu wired limit (persistent)"
-if ! grep -q "iogpu.wired_limit_mb" /etc/sysctl.conf 2>/dev/null; then
-  echo "iogpu.wired_limit_mb=$WIRED_LIMIT_MB" | sudo tee -a /etc/sysctl.conf >/dev/null
+step "2/6 iogpu wired limit (persistent) — holds 23.5 GiB resident"
+# Without raising this limit macOS caps Metal allocation at ~21 GB on a 32 GB machine,
+# which is too tight for the 23.5 GiB REAP192 weights.
+SYSCTL_CONF=/etc/sysctl.conf
+if ! grep -q "iogpu.wired_limit_mb" "$SYSCTL_CONF" 2>/dev/null; then
+  echo "iogpu.wired_limit_mb=$WIRED_LIMIT_MB" | sudo tee -a "$SYSCTL_CONF" >/dev/null
+  echo "  wrote iogpu.wired_limit_mb=$WIRED_LIMIT_MB to $SYSCTL_CONF (persists across reboots)"
 fi
 sudo sysctl "iogpu.wired_limit_mb=$WIRED_LIMIT_MB"
+echo "  iogpu.wired_limit_mb=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 'check manually')"
 
-step "4/7 Download models (~29 GB total)"
-mkdir -p "$MODELS_DIR"
-dl() {  # dl <repo> <file> <dest-dir>  (plain curl — hf_transfer can serve corrupt stubs via Xet)
-  local repo="$1" file="$2" dest="$3"
-  if [ -s "$dest/$file" ]; then echo "  have $dest/$file"; return 0; fi
-  echo "  $repo/$file"
-  curl -f -L --retry 3 -H "Authorization: Bearer $TOKEN" \
-    "https://huggingface.co/$repo/resolve/main/$file" -o "$dest/$file"
-  local size=$(stat -f%z "$dest/$file" 2>/dev/null || echo 0)
-  [ "$size" -lt 1000 ] && { echo "ERROR: $file download corrupt ($size bytes)"; exit 1; }
-}
-
+step "3/6 Download model (~38 GB total)"
 MAIN_DIR="$MODELS_DIR/$MODEL_ID"
-DRAFT_DIR="$MODELS_DIR/Qwen4-35B-A3B-Dflash2"
-mkdir -p "$MAIN_DIR/tokenizer-compat" "$DRAFT_DIR"
+mkdir -p "$MAIN_DIR"
 
-dl "$MODEL_REPO" config.json "$MAIN_DIR"
-dl "$MODEL_REPO" generation_config.json "$MAIN_DIR"
-dl "$MODEL_REPO" model.safetensors.index.json "$MAIN_DIR"
-dl "$MODEL_REPO" preprocessor_config.json "$MAIN_DIR" || true
-dl "$MODEL_REPO" tokenizer_config.json "$MAIN_DIR"
-dl "$MODEL_REPO" tiktoken.model "$MAIN_DIR"
-dl "$MODEL_REPO" chat_template.jinja "$MAIN_DIR"
-dl "$MODEL_REPO" oq_imatrix_report.json "$MAIN_DIR" || true
-for f in tokenizer.json tokenizer_config.json; do
-  dl "$MODEL_REPO" "tokenizer-compat/$f" "$MAIN_DIR/tokenizer-compat"
+# --- config and tokenizer files ---
+for f in \
+  config.json \
+  generation_config.json \
+  model.safetensors.index.json \
+  chat_template.jinja \
+  EXTERNAL_PLE.json \
+  ple-store.json \
+  tiktoken.model \
+  tokenizer.json \
+  tokenizer_config.json \
+  tokenizer_config.json \
+  preprocessor_config.json \
+  processor_config.json \
+  processing_qwen4.py \
+  encoding_qwen4.py \
+  qwen4_detector.py \
+  tokenization_qwen4.py \
+  video_preprocessor_config.json \
+  configuration.json; do
+  dl "$MODEL_REPO" "$f" "$MAIN_DIR" || true   # non-critical files skipped with || true
 done
-# DFlash2 draft (790 MB)
-dl RadixArk/Qwen4-35B-A3B-Dflash2 config.json "$DRAFT_DIR"
-dl RadixArk/Qwen4-35B-A3B-Dflash2 model.safetensors "$DRAFT_DIR"
+# re-run critical files without fallback
+dl "$MODEL_REPO" config.json                   "$MAIN_DIR"
+dl "$MODEL_REPO" generation_config.json        "$MAIN_DIR"
+dl "$MODEL_REPO" model.safetensors.index.json  "$MAIN_DIR"
+dl "$MODEL_REPO" tokenizer.json                "$MAIN_DIR"
+dl "$MODEL_REPO" tokenizer_config.json         "$MAIN_DIR"
+dl "$MODEL_REPO" tiktoken.model                "$MAIN_DIR"
+dl "$MODEL_REPO" chat_template.jinja           "$MAIN_DIR"
 
-# main shards listed in the index
-while IFS=$'\t' read -r repo file; do dl "$repo" "$file" "$MAIN_DIR"; done \
-  < <(python3 - "$MAIN_DIR/model.safetensors.index.json" "$MODEL_REPO" <<'EOF'
-import json, sys
-idx = json.load(open(sys.argv[1]))
-for shard in sorted(set(idx["weight_map"].values())):
-    print(f"{sys.argv[2]}\t{shard}")
-EOF
-)
+# --- safetensors shards (6 shards, ~25.3 GB combined) ---
+# Parse the index to get the exact shard list (avoids hardcoding shard count)
+python3 - "$MAIN_DIR/model.safetensors.index.json" "$MODEL_REPO" "$MAIN_DIR" "$TOKEN" <<'PYEOF'
+import json, sys, subprocess, os, urllib.request
 
-step "5/7 Tokenizer setup"
-OMPYPY=/opt/homebrew/opt/omlx/libexec/bin/python3.11
-"$OMPYPY" - "$MAIN_DIR" <<'EOF'
-import json, sys, shutil
-model_dir = sys.argv[1]
-from tokenizers import Tokenizer
-tok = Tokenizer.from_file(f"{model_dir}/tokenizer-compat/tokenizer.json")
-probe = "The quick brown fox jumps over the lazy dog! naïve café 中文 🚀"
-assert tok.decode(tok.encode(probe).ids) == probe, "tokenizer roundtrip FAILED"
-print("tokenizer-compat roundtrip OK")
-tc = json.load(open(f"{model_dir}/tokenizer_config.json"))
-tc.pop("auto_map", None)
-tc["tokenizer_class"] = "PreTrainedTokenizerFast"
-json.dump(tc, open(f"{model_dir}/tokenizer_config.json", "w"), indent=2)
-shutil.copy(f"{model_dir}/tokenizer_config.json", f"{model_dir}/tokenizer-compat/tokenizer_config.json")
-shutil.copy(f"{model_dir}/tokenizer-compat/tokenizer.json", f"{model_dir}/tokenizer.json")
-print("tokenizer_config neutralized; tokenizer.json at root + compat")
-EOF
+index_file, repo, dest, token = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+idx = json.load(open(index_file))
+shards = sorted(set(idx["weight_map"].values()))
+print(f"  {len(shards)} shards to download")
+for shard in shards:
+    out = os.path.join(dest, shard)
+    if os.path.exists(out):
+        sz = os.path.getsize(out)
+        if sz > 1_000_000:
+            print(f"  skip (exists, {sz/1e9:.2f} GB): {shard}")
+            continue
+    url = f"https://huggingface.co/{repo}/resolve/main/{shard}"
+    print(f"  downloading {shard} ...", flush=True)
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=7200) as r, open(out, "wb") as f:
+        while True:
+            chunk = r.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    sz = os.path.getsize(out)
+    print(f"  done: {shard} ({sz/1e9:.2f} GB)")
+    if sz < 1_000_000:
+        print(f"ERROR: {shard} corrupt ({sz} bytes)")
+        sys.exit(1)
+PYEOF
 
-step "6/7 oMLX settings"
-mkdir -p ~/.omlx
-if [ ! -f ~/.omlx/settings.json ]; then
-  "$OMLX_CLI" start >/dev/null 2>&1 || true; sleep 10; "$OMLX_CLI" stop >/dev/null 2>&1 || true
+# --- PLE (n-gram table) — 12.8 GB, streams from SSD at runtime ---
+# This is the Per-Layer Embedding lookup table. It is NOT loaded into RAM;
+# mlx-lm mmaps it from SSD and reads one row per token.
+PLE_FILE="$MAIN_DIR/ple-q4.rows"
+if [ -f "$PLE_FILE" ]; then
+  PLE_SIZE=$(stat -f%z "$PLE_FILE" 2>/dev/null || stat -c%s "$PLE_FILE" 2>/dev/null || echo 0)
+  if [ "$PLE_SIZE" -gt 10000000000 ]; then
+    echo "  skip ple-q4.rows (exists, $(echo "$PLE_SIZE / 1000000000" | bc) GB)"
+  else
+    echo "  ple-q4.rows exists but small ($PLE_SIZE bytes) — re-downloading"
+    rm -f "$PLE_FILE"
+    dl "$MODEL_REPO" "ple-q4.rows" "$MAIN_DIR"
+  fi
+else
+  dl "$MODEL_REPO" "ple-q4.rows" "$MAIN_DIR"
 fi
-python3 - "$PORT" "$GUARD_CEILING_GB" <<'EOF'
-import json, sys, os
-port, guard = int(sys.argv[1]), float(sys.argv[2])
-p = os.path.expanduser("~/.omlx/settings.json")
-d = json.load(open(p)) if os.path.exists(p) else {}
-d.setdefault("server", {})["port"] = port
-d.setdefault("memory", {}).update({
-  "memory_guard_tier": "custom",
-  "memory_guard_custom_ceiling_gb": guard,
-  "prefill_memory_guard": True, "chunked_prefill": True,
-  "soft_threshold": 0.85, "hard_threshold": 0.95,
-})
-json.dump(d, open(p, "w"), indent=2)
-print("settings.json patched")
-EOF
-python3 - "$CTX" "$DRAFT_DIR" <<'EOF'
-import json, sys, os
-ctx, draft = int(sys.argv[1]), sys.argv[2]
-p = os.path.expanduser("~/.omlx/model_settings.json")
-d = json.load(open(p)) if os.path.exists(p) else {"models": {}}
-m = d.setdefault("models", {}).setdefault("Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp", {})
-m.pop("external_engine", None)   # native MLX engine — Splash cannot run on M1/M2
-m.update({
-  "dflash_draft_model": draft,
-  "max_context_window": ctx,
-  "qwen4_ple_ssd_offload": True,
-  "mtp_enabled": True,
-  "preserve_thinking": True,
-  "trust_remote_code": True,
-  "temperature": 1.0, "top_p": 0.95, "top_k": 20,
-})
-json.dump(d, open(p, "w"), indent=2)
-print(f"model_settings: native MLX engine, {ctx} ctx")
-EOF
 
-step "7/7 CLI + omp registration"
+step "4/6 Verify downloads"
+python3 - "$MAIN_DIR" <<'PYEOF'
+import os, sys, json
+
+d = sys.argv[1]
+idx = json.load(open(f"{d}/model.safetensors.index.json"))
+shards = sorted(set(idx["weight_map"].values()))
+errors = []
+for s in shards:
+    p = os.path.join(d, s)
+    if not os.path.exists(p):
+        errors.append(f"MISSING: {s}")
+    elif os.path.getsize(p) < 1_000_000:
+        errors.append(f"CORRUPT: {s} ({os.path.getsize(p)} bytes)")
+    else:
+        print(f"  OK {s} ({os.path.getsize(p)/1e9:.2f} GB)")
+
+ple = os.path.join(d, "ple-q4.rows")
+if not os.path.exists(ple) or os.path.getsize(ple) < 10_000_000_000:
+    errors.append(f"MISSING/CORRUPT: ple-q4.rows ({os.path.getsize(ple) if os.path.exists(ple) else 0} bytes)")
+else:
+    print(f"  OK ple-q4.rows ({os.path.getsize(ple)/1e9:.2f} GB)")
+
+for e in errors:
+    print(f"ERROR: {e}")
+if errors:
+    sys.exit(1)
+print(f"\nAll {len(shards)} shards + PLE verified.")
+PYEOF
+
+step "5/6 qwen4-cyber CLI + omp registration"
 mkdir -p ~/.local/bin
-cat > ~/.local/bin/qwen4 <<'CLI'
+cat > ~/.local/bin/qwen4-cyber <<CLISCRIPT
 #!/usr/bin/env bash
-# qwen4 — start/stop the oMLX Qwen4 server (M1 Pro native-MLX stack).
+# qwen4-cyber — start/stop the mlx-lm Qwen4-REAP192-Cyber server (M1 Pro stack).
 set -u
-PORT=9090
-MODEL_ID="Qwen4-35B-A3B-Uncensored-oQ2.5e-mtp"
-OMLX_CLI="/Applications/oMLX.app/Contents/MacOS/omlx-cli"
-running() { curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q "$MODEL_ID"; }
-case "${1:-}" in
+PORT=$PORT
+MODEL_DIR="$MAIN_DIR"
+MODEL_ID="$MODEL_ID"
+CTX=$CTX
+LOG=\$HOME/.mlx/server.log
+PID_FILE=\$HOME/.mlx/server.pid
+
+running() { [ -f "\$PID_FILE" ] && kill -0 "\$(cat "\$PID_FILE")" 2>/dev/null; }
+
+case "\${1:-status}" in
   start)
-    if running; then echo "qwen4 already running on :$PORT"; exit 0; fi
-    "$OMLX_CLI" start 2>&1 | tail -1
+    if running; then echo "qwen4-cyber already running on :\$PORT"; exit 0; fi
+    mkdir -p "\$(dirname "\$LOG")"
+    echo "Starting qwen4-cyber (mlx-lm, port \$PORT, ctx \$CTX)..."
+    nohup python3 -m mlx_lm.server \\
+      --model "\$MODEL_DIR" \\
+      --port \$PORT \\
+      --max-tokens \$CTX \\
+      --trust-remote-code \\
+      >> "\$LOG" 2>&1 &
+    echo \$! > "\$PID_FILE"
     echo -n "waiting for server"
-    for i in $(seq 1 60); do
-      if running; then echo " ok (http://127.0.0.1:$PORT/v1, $MODEL_ID)"; exit 0; fi
-      echo -n "."; sleep 5
+    for i in \$(seq 1 60); do
+      if curl -sf "http://127.0.0.1:\$PORT/v1/models" >/dev/null 2>&1; then
+        echo " ok (http://127.0.0.1:\$PORT/v1)"
+        exit 0
+      fi
+      echo -n "."; sleep 3
     done
-    echo " timeout — check: qwen4 logs"; exit 1 ;;
-  stop) "$OMLX_CLI" stop 2>&1 | tail -1 ;;
+    echo " timeout — check: qwen4-cyber logs"; exit 1 ;;
+  stop)
+    if running; then
+      kill "\$(cat "\$PID_FILE")" 2>/dev/null; rm -f "\$PID_FILE"
+      echo "qwen4-cyber stopped"
+    else echo "qwen4-cyber not running"; fi ;;
   status)
     if running; then
-      CTX=$(curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" | python3 -c "import json,sys; d=[m for m in json.load(sys.stdin)['data'] if m['id']=='$MODEL_ID']; print(d[0]['max_model_len'] if d else '?')" 2>/dev/null)
-      echo "qwen4 RUNNING — $MODEL_ID | ${CTX:-?} ctx | http://127.0.0.1:$PORT/v1"
-    else echo "qwen4 stopped"; fi ;;
-  logs) tail -n 50 -f ~/.omlx/logs/server.log ;;
-  *) echo "usage: qwen4 {start|stop|status|logs}"; exit 1 ;;
+      echo "qwen4-cyber RUNNING — \$MODEL_ID | ctx \$CTX | http://127.0.0.1:\$PORT/v1"
+    else echo "qwen4-cyber stopped"; fi ;;
+  logs) tail -n 50 -f "\$LOG" ;;
+  *) echo "usage: qwen4-cyber {start|stop|status|logs}"; exit 1 ;;
 esac
-CLI
-chmod +x ~/.local/bin/qwen4
+CLISCRIPT
+chmod +x ~/.local/bin/qwen4-cyber
+echo "  installed: ~/.local/bin/qwen4-cyber"
 
 # omp provider registration (idempotent)
-if [ -f ~/.omp/agent/models.yml ] && ! grep -q "local-omlx:" ~/.omp/agent/models.yml; then
-  cat >> ~/.omp/agent/models.yml <<EOF
+if [ -f ~/.omp/agent/models.yml ]; then
+  if ! grep -q "local-omlx:" ~/.omp/agent/models.yml; then
+    cat >> ~/.omp/agent/models.yml <<YAMLEOF
 
   local-omlx:
     baseUrl: http://127.0.0.1:$PORT/v1
@@ -213,17 +270,52 @@ if [ -f ~/.omp/agent/models.yml ] && ! grep -q "local-omlx:" ~/.omp/agent/models
     models:
       - id: $MODEL_ID
         contextWindow: $CTX
-EOF
+YAMLEOF
+    echo "  registered local-omlx provider in models.yml"
+  else
+    echo "  local-omlx already in models.yml — skipping"
+  fi
 fi
 
-step "Start + validate"
-qwen4 start || true
-sleep 5
-echo "warming (loads model)…"
-curl -s -m 300 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+step "6/6 Start + validate"
+# Ensure PATH includes uv-installed tools
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+qwen4-cyber start
+
+echo "warming up (first token takes ~15s while Metal compiles kernels)..."
+REPLY=$(curl -s -m 120 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"$MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17*23? Answer with the number only.\"}],\"max_tokens\":50}" \
-  | python3 -c "import json,sys; r=json.load(sys.stdin); print('reply:', (r['choices'][0]['message'].get('content') or r['choices'][0]['message'].get('reasoning_content',''))[:60], '| expected: 391')"
+  -d "{
+    \"model\": \"$MODEL_ID\",
+    \"messages\": [{\"role\": \"user\", \"content\": \"What is 17*23? Answer with the number only.\"}],
+    \"max_tokens\": 10,
+    \"temperature\": 0
+  }" | python3 -c "
+import json, sys
+try:
+    r = json.load(sys.stdin)
+    print(r['choices'][0]['message'].get('content','').strip())
+except Exception as e:
+    print('parse error:', e)
+")
+echo "reply: $REPLY  | expected: 391"
+
 echo
-echo "DONE. M1 Pro stack: native MLX engine | ${CTX} ctx | ${GUARD_CEILING_GB}GB guard | ${WIRED_LIMIT_MB}MB wired limit | :${PORT}"
-echo "If the memory guard rejects: lower CTX to 65536 in ~/.omlx/model_settings.json and restart."
+echo "════════════════════════════════════════════════════════"
+echo "DONE. M1 Pro Cyber stack:"
+echo "  Model  : $MODEL_ID"
+echo "  Engine : mlx-lm (Apple MLX, Metal native — no Splash needed)"
+echo "  RAM    : ~23.5 GiB resident + 12.8 GiB PLE on SSD"
+echo "  Context: ${CTX} tokens (raise to 131072 if memory permits)"
+echo "  Port   : $PORT"
+echo "  omp    : local-omlx/$MODEL_ID"
+echo "  CLI    : qwen4-cyber {start|stop|status|logs}"
+echo ""
+echo "Security benchmarks (REAP192, 192/256 experts, Frozen-GDN):"
+echo "  SecBench EN (Q4): 81.0%  |  Rook-SecOps: 93.5%"
+echo "  Sigma YAML: 6/6  |  Anti-loop gate: 0/12 loops"
+echo ""
+echo "If guard rejects at 65k ctx: qwen4-cyber stop, edit CTX=32768 in"
+echo "  ~/.local/bin/qwen4-cyber, then qwen4-cyber start"
+echo "════════════════════════════════════════════════════════"

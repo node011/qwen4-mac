@@ -1,6 +1,6 @@
 # qwen4-mac
 
-Run **Qwen4-35B-A3B-Uncensored** (262k context, ~104 tok/s) on a **36 GB M3/M4 Apple Silicon Mac** — with full app headroom.
+Run **Qwen4-35B-A3B-Uncensored** (262k context, ~95-120 tok/s) on a **36 GB M3/M4 Apple Silicon Mac** — with full app headroom.
 
 > **⚠️ Hardware requirement: M3 or M4 chip only.**
 > This stack uses [Splash](https://github.com/incoai/splash) for SSD weight streaming. Splash requires Apple GPU Family 9 (M3+). M1 and M2 chips (GPU Family 7/8) will get a hard error at startup:
@@ -14,7 +14,7 @@ Run **Qwen4-35B-A3B-Uncensored** (262k context, ~104 tok/s) on a **36 GB M3/M4 A
 >
 > | | M3/M4 36 GB (this README) | M1/M2 32 GB ([m1pro/](m1pro/)) |
 > |---|---|---|
-> | Engine | Splash 1.7.7 (SSD streaming + DFlash2) | oMLX 0.8.7 native MLX |
+> | Engine | Splash 1.9.3 (SSD streaming + DFlash2) | oMLX native MLX |
 > | Model | Chungulus Uncensored oQ4e-MTP (~34 GB) | studio-rizi Uncensored oQ2.5e-MTP (~28 GB) |
 > | Context | 262k | 128k target (64k fallback) |
 > | Wired limit | 33 GB persistent | 26 GB persistent |
@@ -47,8 +47,8 @@ Both models are drop-in interchangeable: change `MODEL_REPO`/`MODEL_ID` at the t
 | Metric | Value |
 |---|---|
 | Context window | **262,144 tokens** (1,048,576 native — KV spills to SSD past ~254k) |
-| Decode speed | ~104 tok/s (DFlash2 speculative decoding) |
-| Splash RAM budget | 18 GB (pinned; system stays ~30% free for apps) |
+| Decode speed | ~95-120 tok/s (DFlash2 speculative decoding; oMLX 0.8.9 + Splash 1.9.3) |
+| Splash RAM budget | 22 GB (pinned; system stays ~30% free for apps) |
 | Full growth curve 44k→259k | all pass, 0.8–50s per request |
 | Cached turns | 0.8–1.1s |
 
@@ -67,10 +67,11 @@ cd qwen4-mac
 
 ## What the script does
 
-1. Installs **Splash 1.7.7** (`incoai/tap/splash`) — the streaming engine
-2. Installs **oMLX HEAD** — stable 0.8.5 predates Qwen4-on-Splash support
-   (needs [jundot/omlx#5928](https://github.com/jundot/omlx/pull/5928) + [#6069](https://github.com/jundot/omlx/pull/6069));
-   the script verifies the support marker and refuses to continue without it
+1. Installs **Splash 1.9.3** (`incoai/tap/splash`; if the tap formula still points at 1.9.0
+   the script patches it to 1.9.3) — the streaming engine
+2. Installs **oMLX 0.8.9** (DMG release) — stable build with Qwen4-on-Splash support
+   ([jundot/omlx#5928](https://github.com/jundot/omlx/pull/5928) + [#6069](https://github.com/jundot/omlx/pull/6069)),
+   plus the persistent iogpu wired-limit LaunchDaemon required for DFlash2
 3. Downloads `Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP` + the `RadixArk/Qwen4-35B-A3B-Dflash2`
    draft, with corrupt-stub size checks on every file (Xet CDN occasionally serves
    "Entry not found" placeholders — never trust a 15-byte chat template)
@@ -78,9 +79,9 @@ cd qwen4-mac
    the script verifies it and neutralizes the custom-code auto_map (the original mlx-community
    repo ships no tokenizer.json — see git history for the hand-built TikTokenConverter path)
 5. Uses the repo's real `chat_template.jinja` (the original mlx-community oQ4e repo doesn't ship one)
-6. Writes the validated config: Splash engine, 18 GB budget, custom 28 GB memory guard,
+6. Writes the validated config: Splash engine, 22 GB budget, custom 28 GB memory guard,
    262k context, port 9090
-7. Registers an `omlx-model` CLI (`start|stop|status|logs`) and an omp provider
+7. Registers a `qwen4` CLI (`start|stop|status|logs`) and an omp provider
    (`local-omlx/Qwen4-35B-A3B-Uncensored-oQ4e-MTP`)
 
 ## Tuning per machine
@@ -88,7 +89,7 @@ cd qwen4-mac
 Top of `llm-setup.sh`:
 
 ```bash
-SPLASH_MAX_GB=18    # Splash RAM budget (18 on 36GB; ~12-14 on 24GB)
+SPLASH_MAX_GB=22    # Splash RAM budget (22 on 36GB; ~12-14 on 24GB)
 GUARD_CEILING_GB=28 # oMLX memory guard ceiling (28 on 36GB; ~20 on 24GB)
 CTX=262144          # 262144 validated; up to 1048576 native
 ```
@@ -119,6 +120,7 @@ The `--model` id must match `/v1/models` exactly. Random baseline: 25%.
 ```
 llm-setup.sh        # the whole setup, one idempotent script (M3/M4, Splash)
 m1pro/              # M1/M2 32 GB stack: README.md (plan) + setup.sh (automated)
+qwen4-tunnel.sh     # SSH tunnel helper (client/reverse/check) for reaching :9090 from another host
 mem-monitor.sh      # live memory sampler (free%, Splash footprint, swap) for session monitoring
 benchmark/          # 293-question webapp-pentest benchmark + runner + scorer
 docs/

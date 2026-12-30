@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # llm-setup.sh — replicate the proven Qwen4/Splash local-LLM stack on another Apple Silicon Mac.
 #
-# Validated on: M4 Max 36 GB, macOS 26.x — 262k ctx, ~104 tok/s, Splash pinned at 18 GB,
+# Validated on: M4 Max 36 GB, macOS 26/27 — 262k ctx, ~95-120 tok/s, Splash budget 22 GB,
 # SSD-streamed weights + PLE table. Works on 24 GB+ Macs (tune SPLASH_MAX_GB down).
 #
 # What this builds:
-#   1. oMLX (HEAD build — carries Qwen4-on-Splash support, PRs #5928 + #6069)
-#   2. Splash 1.8.2 engine (incoai/tap/splash) — requires M3/M4 (GPU Family 9+)
+#   1. Splash 1.9.3 engine (incoai/tap/splash; patches the tap formula if it still ships 1.9.0)
+#      — requires M3/M4 (GPU Family 9+)
+#   2. oMLX 0.8.9 (DMG install — stable release with Qwen4-on-Splash support)
 #   3. Qwen4-35B-A3B-Uncensored MLX oQ4e-MTP model + DFlash2 draft (HuggingFace, ~34 GB)
 #   4. Tokenizer setup (the uncensored repo ships a ready tokenizer-compat — validated, not converted)
-#   5. oMLX settings: Splash engine, 18 GB budget, custom 28 GB guard, port 9090, 262k ctx
+#   5. oMLX settings: Splash engine, 22 GB budget, custom 28 GB guard, port 9090, 262k ctx
 #   6. omp registration: local-omlx provider, contextWindow 262144
 #   7. qwen4 CLI (~/.local/bin)
 #
@@ -45,7 +46,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── tune per machine ─────────────────────────────────────────────────────────
-SPLASH_MAX_GB=22      # Splash RAM budget (22 on 36GB — required for oMLX 0.8.7 DFlash2 ceiling math; ~14 on 24GB machines)
+SPLASH_MAX_GB=22      # Splash RAM budget (22 on 36GB — required for oMLX DFlash2 ceiling math; ~14 on 24GB machines)
 GUARD_CEILING_GB=28   # oMLX memory guard custom ceiling (28 on 36GB; ~20 on 24GB)
 CTX=262144            # context window (262144 validated; up to 1048576 native)
 PORT=9090
@@ -62,29 +63,47 @@ step() { echo; echo "── $* ────────────────�
 step "1/7 Homebrew deps"
 brew install -q python@3.11 2>/dev/null || true
 
-step "2/7 Splash engine"
+step "2/7 Splash engine (1.9.3)"
 brew install incoai/tap/splash 2>/dev/null || true
+# Homebrew tap may lag behind releases (it shipped 1.9.0 while 1.9.3 was current).
+# If the tap formula still points at 1.9.0, patch it to 1.9.3 (tarball + bottle sha256).
+TAP=$(brew --repo incoai/tap 2>/dev/null || true)
+if [ -n "$TAP" ] && [ -f "$TAP/Formula/splash.rb" ] && grep -q 'releases/download/1.9.0/splash-1.9.0-arm64-macos26' "$TAP/Formula/splash.rb"; then
+  python3 - "$TAP/Formula/splash.rb" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace('releases/download/1.9.0/splash-1.9.0-arm64-macos26.tar.gz',
+              'releases/download/1.9.3/splash-1.9.3-arm64-macos26.tar.gz')
+s = re.sub(r'sha256 "[0-9a-f]{64}"', 'sha256 "d6af21edb269290b286c270b1e5f9e866561f49c56eb65f7e15e3ed6d1b19756"', s, count=1)
+s = s.replace('root_url "https://github.com/incoai/splash/releases/download/1.9.0"',
+              'root_url "https://github.com/incoai/splash/releases/download/1.9.3"')
+s = re.sub(r'arm64_tahoe: "[0-9a-f]{64}"', 'arm64_tahoe: "536caa8eac206dc71e846448093123c28139ae8e4a4477378234205c4831ede9"', s)
+open(p, 'w').write(s)
+PY
+  brew reinstall incoai/tap/splash 2>/dev/null || true
+fi
 splash --version
 
-step "3/7 oMLX 0.8.7 (DMG install — stable release with Qwen4 Splash support)"
-# 0.8.7 ships as a DMG (no brew bottle, no Xcode needed). The brew formula
+step "3/7 oMLX 0.8.9 (DMG install — stable release with Qwen4 Splash support)"
+# 0.8.9 ships as a DMG (no brew bottle, no Xcode needed). The brew formula
 # requires full Xcode.app to compile — the DMG is the correct install path.
-OMLX_DMG_URL="https://github.com/jundot/omlx/releases/download/v0.8.7/oMLX-0.8.7-macos26-27.dmg"
+OMLX_DMG_URL="https://github.com/jundot/omlx/releases/download/v0.8.9/oMLX-0.8.9-macos26-27.dmg"
 OMLX_CLI="/Applications/oMLX.app/Contents/MacOS/omlx-cli"
-if [ ! -f "$OMLX_CLI" ] || ! "$OMLX_CLI" --version 2>/dev/null | grep -q "0.8.7"; then
-  echo "  Downloading oMLX 0.8.7 DMG (~387 MB)..."
-  curl -sL -m 600 "$OMLX_DMG_URL" -o /tmp/omlx-0.8.7.dmg
-  hdiutil attach /tmp/omlx-0.8.7.dmg -quiet -nobrowse -mountpoint /Volumes/oMLX087
-  cp -R /Volumes/oMLX087/oMLX.app /Applications/
-  hdiutil detach /Volumes/oMLX087 -quiet
-  rm /tmp/omlx-0.8.7.dmg
+if [ ! -f "$OMLX_CLI" ] || ! "$OMLX_CLI" --version 2>/dev/null | grep -q "0.8.9"; then
+  echo "  Downloading oMLX 0.8.9 DMG (~387 MB)..."
+  curl -sL -m 900 "$OMLX_DMG_URL" -o /tmp/omlx-0.8.9.dmg
+  hdiutil attach /tmp/omlx-0.8.9.dmg -quiet -nobrowse -mountpoint /Volumes/oMLX089
+  cp -R /Volumes/oMLX089/oMLX.app /Applications/
+  hdiutil detach /Volumes/oMLX089 -quiet
+  rm /tmp/omlx-0.8.9.dmg
 fi
 ln -sf "$OMLX_CLI" /opt/homebrew/bin/omlx
 omlx --version
 omlx stop >/dev/null 2>&1 || true
 
-step "3b/7 iogpu wired limit — persistent via LaunchDaemon (required for DFlash2 on 0.8.7)"
-# oMLX 0.8.7 reads max_recommended_working_set_size; without raising it, DFlash2
+step "3b/7 iogpu wired limit — persistent via LaunchDaemon (required for DFlash2 on 0.8.7+)"
+# oMLX reads max_recommended_working_set_size; without raising it, DFlash2
 # draft speculation is disabled and speed drops from ~104 to ~53 tok/s.
 PLIST_DST="/Library/LaunchDaemons/com.local.iogpu-wired-limit.plist"
 if [ ! -f "$PLIST_DST" ]; then
